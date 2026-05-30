@@ -117,12 +117,18 @@ struct ResolvedRelationName {
 
 impl ResolvedRelationName {
     fn new(table_name: impl Into<String>, schema: Option<String>) -> Self {
-        Self {
-            table_name: table_name.into(),
-            schema: schema
-                .map(|schema| schema.trim().to_string())
-                .filter(|schema| !schema.is_empty()),
-        }
+        let table_name = table_name.into();
+        let schema = schema
+            .map(|schema| schema.trim().to_string())
+            .filter(|schema| !schema.is_empty());
+        let table_name = schema
+            .as_deref()
+            .and_then(|schema_name| table_name.strip_prefix(&format!("{schema_name}.")))
+            .filter(|relation_name| !relation_name.is_empty())
+            .unwrap_or(&table_name)
+            .to_string();
+
+        Self { table_name, schema }
     }
 
     fn schema_ref(&self) -> Option<&str> {
@@ -337,14 +343,17 @@ impl TableService {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let (embedded_schema, embedded_name) = resolve_table_reference(table_name, schema);
 
         if !is_view {
             if let Ok(tables) = schema_introspection.list_tables(schema).await {
                 if let Some(table) = tables.iter().find(|table| table.name == table_name) {
-                    return ResolvedRelationName::new(table.name.clone(), table.schema.clone());
+                    return ResolvedRelationName::new(
+                        table.name.clone(),
+                        table.schema.clone().or_else(|| embedded_schema.clone()),
+                    );
                 }
 
-                let (embedded_schema, embedded_name) = resolve_table_reference(table_name, schema);
                 if is_known_schema_name(embedded_schema.as_deref(), &known_schema_names) {
                     return ResolvedRelationName::new(embedded_name, embedded_schema);
                 }
@@ -355,7 +364,7 @@ impl TableService {
                 {
                     return ResolvedRelationName::new(
                         relation_display_name(&table.name, &embedded_name),
-                        table.schema,
+                        table.schema.or_else(|| embedded_schema.clone()),
                     );
                 }
             }
@@ -363,10 +372,12 @@ impl TableService {
 
         if let Ok(views) = schema_introspection.list_views(schema).await {
             if let Some(view) = views.iter().find(|view| view.name == table_name) {
-                return ResolvedRelationName::new(view.name.clone(), view.schema.clone());
+                return ResolvedRelationName::new(
+                    view.name.clone(),
+                    view.schema.clone().or_else(|| embedded_schema.clone()),
+                );
             }
 
-            let (embedded_schema, embedded_name) = resolve_table_reference(table_name, schema);
             if is_known_schema_name(embedded_schema.as_deref(), &known_schema_names) {
                 return ResolvedRelationName::new(embedded_name, embedded_schema);
             }
@@ -377,7 +388,7 @@ impl TableService {
             {
                 return ResolvedRelationName::new(
                     relation_display_name(&view.name, &embedded_name),
-                    view.schema,
+                    view.schema.or_else(|| embedded_schema.clone()),
                 );
             }
         }
@@ -385,10 +396,12 @@ impl TableService {
         if connection.supports_materialized_views() {
             if let Ok(views) = schema_introspection.list_materialized_views(schema).await {
                 if let Some(view) = views.iter().find(|view| view.name == table_name) {
-                    return ResolvedRelationName::new(view.name.clone(), view.schema.clone());
+                    return ResolvedRelationName::new(
+                        view.name.clone(),
+                        view.schema.clone().or_else(|| embedded_schema.clone()),
+                    );
                 }
 
-                let (embedded_schema, embedded_name) = resolve_table_reference(table_name, schema);
                 if is_known_schema_name(embedded_schema.as_deref(), &known_schema_names) {
                     return ResolvedRelationName::new(embedded_name, embedded_schema);
                 }
@@ -399,13 +412,12 @@ impl TableService {
                 {
                     return ResolvedRelationName::new(
                         relation_display_name(&view.name, &embedded_name),
-                        view.schema,
+                        view.schema.or_else(|| embedded_schema.clone()),
                     );
                 }
             }
         }
 
-        let (embedded_schema, embedded_name) = resolve_table_reference(table_name, schema);
         ResolvedRelationName::new(embedded_name, embedded_schema)
     }
 
@@ -3509,6 +3521,15 @@ mod tests {
             relation.to_raw_driver_table_name(),
             "public.activity_communications"
         );
+    }
+
+    #[test]
+    fn resolved_relation_strips_repeated_schema_from_catalog_name() {
+        let relation = ResolvedRelationName::new("tto.client", Some("tto".to_string()));
+
+        assert_eq!(relation.table_name, "client");
+        assert_eq!(relation.schema_ref(), Some("tto"));
+        assert_eq!(relation.to_raw_driver_table_name(), "tto.client");
     }
 
     #[test]
